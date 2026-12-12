@@ -1,4 +1,5 @@
 """Multi-API fallback data router with circuit-breaker cooldowns and DB caching."""
+import os
 import time
 
 import pandas as pd
@@ -143,6 +144,43 @@ def _espn_rows(js: dict, comp: str) -> list[dict]:
     return rows
 
 
+# Primary host first, then ESPN's alternate host as a backup.
+_ESPN_HOSTS = [
+    _ESPN_BASE,
+    "https://site.web.api.espn.com/apis/site/v2/sports/soccer",
+]
+_ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (football-predictor personal app)"}
+
+
+def _espn_get_month(slug: str, month: str) -> dict:
+    """One month of scoreboard (month = YYYYMM). Retries 5xx/network errors once,
+    then tries the backup host. 403/429 are raised at once so the caller can cool down."""
+    last: Exception | None = None
+    for base in _ESPN_HOSTS:
+        for _ in range(2):
+            try:
+                r = requests.get(
+                    f"{base}/{slug}/scoreboard",
+                    params={"dates": month, "limit": 500},
+                    headers=_ESPN_HEADERS,
+                    timeout=25,
+                )
+                r.raise_for_status()
+                return r.json()
+            except requests.HTTPError as e:
+                code = e.response.status_code if e.response is not None else 0
+                if code in (403, 429):
+                    raise
+                last = e
+                if code < 500:
+                    break  # a 4xx will not fix itself on the same host
+                time.sleep(2)
+            except requests.RequestException as e:
+                last = e
+                time.sleep(2)
+    raise last  # type: ignore[misc]
+
+
 def _fetch_espn_comp(comp: str, days_back: int = 120, days_ahead: int = 7) -> pd.DataFrame:
     slug = ESPN_LEAGUES.get(comp)
     if not slug:
@@ -151,25 +189,31 @@ def _fetch_espn_comp(comp: str, days_back: int = 120, days_ahead: int = 7) -> pd
     start = now - pd.Timedelta(days=days_back)
     end = now + pd.Timedelta(days=days_ahead)
 
+    # ESPN retired date ranges (they return HTTP 400), so ask one month at a time.
+    months = []
+    cur = pd.Timestamp(year=start.year, month=start.month, day=1)
+    while cur.tz_localize(None) <= end.tz_localize(None):
+        months.append(cur.strftime("%Y%m"))
+        cur = cur + pd.offsets.MonthBegin(1)
+
     rows = []
-    cur = start
-    while cur <= end:
-        chunk_end = min(cur + pd.Timedelta(days=29), end)
-        date_range = f"{cur.strftime('%Y%m%d')}-{chunk_end.strftime('%Y%m%d')}"
-        r = requests.get(
-            f"{_ESPN_BASE}/{slug}/scoreboard",
-            params={"dates": date_range, "limit": 300},
-            headers={"User-Agent": "Mozilla/5.0 (football-predictor personal app)"},
-            timeout=25,
-        )
-        r.raise_for_status()
-        rows.extend(_espn_rows(r.json(), comp))
-        cur = chunk_end + pd.Timedelta(days=1)
+    last_error: Exception | None = None
+    for month in months:
+        try:
+            rows.extend(_espn_rows(_espn_get_month(slug, month), comp))
+        except requests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else 0
+            if code in (403, 429):
+                raise
+            last_error = e
+        except requests.RequestException as e:
+            last_error = e
 
     if not rows:
+        if last_error is not None:
+            raise last_error  # every month failed: report it
         return pd.DataFrame(columns=COLS)
-    df = pd.DataFrame(rows, columns=COLS).drop_duplicates(subset=["id"])
-    return df
+    return pd.DataFrame(rows, columns=COLS).drop_duplicates(subset=["id"])
 
 
 # ----------------------------------------------------------------- Provider 3: Highlightly (optional key)
@@ -198,8 +242,8 @@ def _hl_parse_score(state: dict) -> tuple[int | None, int | None]:
     return None, None
 
 
-def _fetch_highlightly_comp(comp: str, key: str) -> pd.DataFrame:
-    league_name = _HL_LEAGUE_NAMES.get(comp)
+def _fetch_highlightly_comp(comp: str, key: str, league_name: str | None = None) -> pd.DataFrame:
+    league_name = league_name or _HL_LEAGUE_NAMES.get(comp)
     if not league_name:
         return pd.DataFrame(columns=COLS)
     headers = {"x-rapidapi-key": key}
@@ -241,24 +285,38 @@ def _fetch_highlightly_comp(comp: str, key: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=COLS) if rows else pd.DataFrame(columns=COLS)
 
 
-# ----------------------------------------------------------------- Worldwide leagues (ESPN only, parallel)
-def _sync_world_comp(comp: str, days_back: int) -> tuple[str, pd.DataFrame, str | None]:
+# ----------------------------------------------------------------- Worldwide leagues (ESPN, Highlightly backup)
+def _sync_world_comp(comp: str, days_back: int, hl_key: str = "") -> tuple[str, pd.DataFrame, str | None, str | None]:
+    """Returns (comp, df, source, error). Highlightly is tried only when ESPN raised an error,
+    never when ESPN simply has no fixtures (off-season), to save its quota."""
+    err = None
     try:
         df = _fetch_espn_comp(comp, days_back=days_back, days_ahead=7)
-        return comp, df, None
+        return comp, df, "ESPN", None
     except requests.HTTPError as e:
         code = e.response.status_code if e.response is not None else 0
-        return comp, pd.DataFrame(columns=COLS), f"HTTP {code}"
+        err = f"HTTP {code}"
     except Exception as e:  # network errors, bad JSON, ...
-        return comp, pd.DataFrame(columns=COLS), str(e)[:80]
+        err = str(e)[:80]
+    if hl_key:
+        try:
+            df = _fetch_highlightly_comp(comp, hl_key, league_name=WORLD[comp][0])
+            if not df.empty:
+                return comp, df, "Highlightly", None
+            err += "; Highlightly: no data"
+        except Exception as e:
+            err += f"; Highlightly: {str(e)[:50]}"
+    return comp, pd.DataFrame(columns=COLS), None, err
 
 
-def sync_world(force: bool = False, workers: int = 6) -> tuple[list[str], int]:
-    """Pull every worldwide league from ESPN in parallel.
+def sync_world(force: bool = False, workers: int = 6, hl_key: str = "") -> tuple[list[str], int]:
+    """Pull every worldwide league, ESPN first and Highlightly as backup, in parallel.
 
     First run fetches ~200 days of history per league; later runs only the last 14 days.
-    A league that ESPN does not serve is skipped and reported, never fatal.
+    A league no source can serve is skipped and reported, never fatal, and its stored
+    fixtures are left untouched.
     """
+    hl_key = hl_key or os.environ.get("HIGHLIGHTLY_KEY", "")
     cool, _ = db.is_in_cooldown("espn")
     if cool:
         return ["Worldwide leagues skipped: ESPN is in cooldown"], 0
@@ -266,15 +324,15 @@ def sync_world(force: bool = False, workers: int = 6) -> tuple[list[str], int]:
     jobs = []
     for comp in WORLD:
         have = cov.get(comp, {}).get("finished", 0)
-        jobs.append((comp, 14 if (have >= 40 and not force) else 200))
+        jobs.append((comp, 14 if (have >= 40 and not force) else 200, hl_key))
     notes, total, blocked = [], 0, 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for comp, df, err in ex.map(lambda j: _sync_world_comp(*j), jobs):
+        for comp, df, source, err in ex.map(lambda j: _sync_world_comp(*j), jobs):
             if err:
                 blocked += err.startswith(("HTTP 403", "HTTP 429"))
                 notes.append(f"{ALL.get(comp, comp)}: {err}")
             elif not df.empty:
-                total += db.upsert_matches(df, "ESPN")
+                total += db.upsert_matches(df, source or "ESPN")
     if blocked >= 5:
         db.set_cooldown("espn", 15, "Many HTTP 403/429 responses")
         notes.append("ESPN is blocking requests from this server; worldwide sync paused for 15 minutes")
@@ -374,7 +432,7 @@ def load_matches(
             db.upsert_matches(fetched, used_source)
             sources_used.add(used_source)
 
-    world_notes, world_rows = sync_world(force=force_refresh)
+    world_notes, world_rows = sync_world(force=force_refresh, hl_key=high_key)
     warnings.extend(world_notes)
     if world_rows:
         sources_used.add("ESPN (worldwide)")
@@ -387,4 +445,4 @@ def load_matches(
         )
 
     db.settle_predictions(final_df)
-    return final_df, warnings, sorted(sources_used) or [db.db_backend_label()]
+    return final_df, warnings, sorted(sources_used) or [db.db_backend_label()]
